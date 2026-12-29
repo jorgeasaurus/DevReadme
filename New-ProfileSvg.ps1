@@ -12,6 +12,13 @@ else {
     throw "config.ps1 not found! Please create it from the template."
 }
 
+function ConvertTo-XmlEscaped {
+    param([string]$Text)
+
+    if ($null -eq $Text) { return "" }
+    return [System.Security.SecurityElement]::Escape($Text)
+}
+
 function Get-DotJustifiedLine {
     param(
         [string]$Key,
@@ -82,7 +89,7 @@ text, tspan {white-space: pre;}
 
     $y = 30
     foreach ($line in $asciiLines) {
-        $escapedLine = $line -replace '&', '&amp;' -replace '<', '&lt;' -replace '>', '&gt;'
+        $escapedLine = ConvertTo-XmlEscaped -Text $line
         $svg += "`n    <tspan x=`"$($layout.AsciiX)`" y=`"$y`">$escapedLine</tspan>"
         $y += $layout.LineHeight
     }
@@ -94,7 +101,8 @@ text, tspan {white-space: pre;}
 
     # Username header
     $emDash = [char]0x2014
-    $svg += "`n    <tspan x=`"$contentX`" y=`"30`">$($Config.Username)</tspan> -"
+    $escapedUsername = ConvertTo-XmlEscaped -Text $Config.Username
+    $svg += "`n    <tspan x=`"$contentX`" y=`"30`">$escapedUsername</tspan> -"
     $svg += ($emDash.ToString() * 43)  # em-dashes for separator
     $svg += "-"
     $svg += $emDash
@@ -106,28 +114,32 @@ text, tspan {white-space: pre;}
         if ($key -eq "Uptime" -or $null -eq $Config.Profile[$key]) {
             # Dynamic field - Uptime/Age
             $dots = Get-DotJustifiedLine -Key "Uptime" -Value $ageValue -TargetWidth $targetWidth
+            $escapedAgeValue = ConvertTo-XmlEscaped -Text $ageValue
             $svg += "<tspan x=`"$contentX`" y=`"$y`" class=`"cc`">. </tspan>"
             $svg += "<tspan class=`"key`">Uptime</tspan>:"
             $svg += "<tspan class=`"cc`" id=`"age_data_dots`"> $dots </tspan>"
-            $svg += "<tspan class=`"value`" id=`"age_data`">$ageValue</tspan>"
+            $svg += "<tspan class=`"value`" id=`"age_data`">$escapedAgeValue</tspan>"
         }
         elseif ($key -eq "Languages.Programming") {
             # Special formatting for Languages.Programming
             $value = $Config.Profile[$key]
             $dots = Get-DotJustifiedLine -Key $key -Value $value -TargetWidth $targetWidth
+            $escapedValue = ConvertTo-XmlEscaped -Text $value
             $svg += "<tspan x=`"$contentX`" y=`"$y`" class=`"cc`">. </tspan>"
             $svg += "<tspan class=`"key`">Languages</tspan>.<tspan class=`"key`">Programming</tspan>:"
             $svg += "<tspan class=`"cc`"> $dots </tspan>"
-            $svg += "<tspan class=`"value`">$value</tspan>"
+            $svg += "<tspan class=`"value`">$escapedValue</tspan>"
         }
         else {
             # Regular profile field
             $value = $Config.Profile[$key]
             $dots = Get-DotJustifiedLine -Key $key -Value $value -TargetWidth $targetWidth
+            $escapedKey = ConvertTo-XmlEscaped -Text $key
+            $escapedValue = ConvertTo-XmlEscaped -Text $value
             $svg += "<tspan x=`"$contentX`" y=`"$y`" class=`"cc`">. </tspan>"
-            $svg += "<tspan class=`"key`">$key</tspan>:"
+            $svg += "<tspan class=`"key`">$escapedKey</tspan>:"
             $svg += "<tspan class=`"cc`"> $dots </tspan>"
-            $svg += "<tspan class=`"value`">$value</tspan>"
+            $svg += "<tspan class=`"value`">$escapedValue</tspan>"
         }
         $y += $layout.LineHeight
     }
@@ -145,10 +157,12 @@ text, tspan {white-space: pre;}
     foreach ($key in $Config.Contact.Keys) {
         $value = $Config.Contact[$key]
         $dots = Get-DotJustifiedLine -Key $key -Value $value -TargetWidth $targetWidth
+        $escapedKey = ConvertTo-XmlEscaped -Text $key
+        $escapedValue = ConvertTo-XmlEscaped -Text $value
         $svg += "`n<tspan x=`"$contentX`" y=`"$y`" class=`"cc`">. </tspan>"
-        $svg += "<tspan class=`"key`">$key</tspan>:"
+        $svg += "<tspan class=`"key`">$escapedKey</tspan>:"
         $svg += "<tspan class=`"cc`"> $dots </tspan>"
-        $svg += "<tspan class=`"value`">$value</tspan>"
+        $svg += "<tspan class=`"value`">$escapedValue</tspan>"
         $y += $layout.LineHeight
     }
 
