@@ -78,6 +78,51 @@ function Get-DailyReadme {
     return "$years year$yearPlural"
 }
 
+function Invoke-GraphQLWithRetry {
+    param(
+        [string]$FuncName,
+        [string]$Body,
+        [int]$MaxRetries = 3,
+        [int]$BaseDelaySeconds = 2
+    )
+
+    for ($attempt = 0; $attempt -le $MaxRetries; $attempt++) {
+        try {
+            return Invoke-RestMethod -Uri "https://api.github.com/graphql" -Method Post -Headers $HEADERS -Body $Body -TimeoutSec 30
+        }
+        catch {
+            $statusCode = $null
+            if ($null -ne $_.Exception.Response) {
+                try {
+                    $statusCode = [int]$_.Exception.Response.StatusCode
+                }
+                catch {
+                    $statusCode = $_.Exception.Response.StatusCode.value__
+                }
+            }
+
+            $isTransient = $statusCode -in @(429, 502, 503, 504)
+            if ($isTransient -and $attempt -lt $MaxRetries) {
+                $delay = [int]($BaseDelaySeconds * [Math]::Pow(2, $attempt))
+                if ($null -ne $_.Exception.Response -and $null -ne $_.Exception.Response.Headers) {
+                    $retryAfterValues = $null
+                    if ($_.Exception.Response.Headers.TryGetValues("Retry-After", [ref]$retryAfterValues)) {
+                        $parsedSeconds = 0
+                        if ([int]::TryParse(($retryAfterValues | Select-Object -First 1), [ref]$parsedSeconds) -and $parsedSeconds -gt 0) {
+                            $delay = [Math]::Min($parsedSeconds, 60)
+                        }
+                    }
+                }
+                Write-Warning "$FuncName received transient HTTP $statusCode (attempt $($attempt + 1)/$($MaxRetries + 1)). Retrying in $delay seconds..."
+                Start-Sleep -Seconds $delay
+                continue
+            }
+
+            throw
+        }
+    }
+}
+
 function Invoke-SimpleRequest {
     param(
         [string]$FuncName,
@@ -92,13 +137,15 @@ function Invoke-SimpleRequest {
         query = $Query
         variables = $Variables
     } | ConvertTo-Json -Depth 10
-    
+
     try {
-        $response = Invoke-RestMethod -Uri "https://api.github.com/graphql" -Method Post -Headers $HEADERS -Body $body
+        $response = Invoke-GraphQLWithRetry -FuncName $FuncName -Body $body
         return $response
     }
     catch {
-        $statusCode = $_.Exception.Response.StatusCode.value__
+        $statusCode = if ($null -ne $_.Exception.Response) {
+            try { [int]$_.Exception.Response.StatusCode } catch { $_.Exception.Response.StatusCode.value__ }
+        } else { "unknown" }
         Write-Error "$FuncName has failed with status code $statusCode : $($_.Exception.Message)"
         throw
     }
@@ -140,9 +187,7 @@ function Get-GraphReposStars {
         [string[]]$OwnerAffiliation,
         $Cursor = $null  # Not typed as [string] so $null stays null
     )
-    
-    $script:QUERY_COUNT.graph_repos_stars++
-    
+
     $query = @"
 query (`$owner_affiliation: [RepositoryAffiliation], `$login: String!, `$cursor: String) {
     user(login: `$login) {
@@ -166,24 +211,41 @@ query (`$owner_affiliation: [RepositoryAffiliation], `$login: String!, `$cursor:
     }
 }
 "@
-    
-    # Only include cursor if it has a value
-    $variables = @{
-        owner_affiliation = $OwnerAffiliation
-        login = $USER_NAME
-    }
-    if ($null -ne $Cursor -and $Cursor -ne "") {
-        $variables['cursor'] = $Cursor
-    }
 
-    $result = Invoke-SimpleRequest -FuncName "Get-GraphReposStars" -Query $query -Variables $variables
-    
-    if ($CountType -eq "repos") {
-        return $result.data.user.repositories.totalCount
-    }
-    elseif ($CountType -eq "stars") {
-        return Get-StarsCounter -Data $result.data.user.repositories.edges
-    }
+    $totalStars = 0
+    $currentCursor = $Cursor
+
+    do {
+        $script:QUERY_COUNT.graph_repos_stars++
+
+        # Only include cursor if it has a value
+        $variables = @{
+            owner_affiliation = $OwnerAffiliation
+            login = $USER_NAME
+        }
+        if ($null -ne $currentCursor -and $currentCursor -ne "") {
+            $variables['cursor'] = $currentCursor
+        }
+
+        $result = Invoke-SimpleRequest -FuncName "Get-GraphReposStars" -Query $query -Variables $variables
+        $repositories = $result.data.user.repositories
+
+        if ($CountType -eq "repos") {
+            return $repositories.totalCount
+        }
+        elseif ($CountType -eq "stars") {
+            $totalStars += Get-StarsCounter -Data $repositories.edges
+            if ($repositories.pageInfo.hasNextPage -and $repositories.pageInfo.endCursor) {
+                $currentCursor = $repositories.pageInfo.endCursor
+            }
+            else {
+                return $totalStars
+            }
+        }
+        else {
+            throw "Unsupported CountType '$CountType'. Expected 'repos' or 'stars'."
+        }
+    } while ($true)
 }
 
 function Get-RecursiveLoc {
@@ -252,7 +314,7 @@ query (`$repo_name: String!, `$owner: String!, `$cursor: String) {
     } | ConvertTo-Json -Depth 10
 
     try {
-        $response = Invoke-RestMethod -Uri "https://api.github.com/graphql" -Method Post -Headers $HEADERS -Body $body
+        $response = Invoke-GraphQLWithRetry -FuncName "Get-RecursiveLoc ($Owner/$RepoName)" -Body $body
 
         if ($null -ne $response.data.repository.defaultBranchRef) {
             return Get-LocCounterOneRepo -Owner $Owner -RepoName $RepoName -Data $Data -CacheComment $CacheComment `
@@ -260,12 +322,15 @@ query (`$repo_name: String!, `$owner: String!, `$cursor: String) {
                 -AdditionTotal $AdditionTotal -DeletionTotal $DeletionTotal -MyCommits $MyCommits
         }
         else {
-            return 0
+            return @(0, 0, 0)
         }
     }
     catch {
         Save-ForceCloseFile -Data $Data -CacheComment $CacheComment
-        if ($_.Exception.Response.StatusCode.value__ -eq 403) {
+        $statusCode = if ($null -ne $_.Exception.Response) {
+            try { [int]$_.Exception.Response.StatusCode } catch { $_.Exception.Response.StatusCode.value__ }
+        } else { $null }
+        if ($statusCode -eq 403) {
             throw "Too many requests in a short amount of time! You've hit the non-documented anti-abuse limit!"
         }
         throw "Get-RecursiveLoc has failed with: $($_.Exception.Message)"
@@ -393,8 +458,8 @@ function New-CacheBuilder {
         $data = Get-Content $filename
     }
     
-    $cacheComment = if ($CommentSize -gt 0 -and $CommentSize -le $data.Count) { $data[0..($CommentSize - 1)] } else { @() }
-    $data = if ($CommentSize -gt 0 -and $CommentSize -lt $data.Count) { $data[$CommentSize..($data.Count - 1)] } elseif ($CommentSize -ge $data.Count) { @() } else { $data }
+    $cacheComment = @(if ($CommentSize -gt 0 -and $CommentSize -le $data.Count) { $data[0..($CommentSize - 1)] })
+    $data = @(if ($CommentSize -gt 0 -and $CommentSize -lt $data.Count) { $data[$CommentSize..($data.Count - 1)] } elseif ($CommentSize -ge $data.Count) { @() } else { $data })
     
     $totalRepos = $Edges.Count
     for ($index = 0; $index -lt $Edges.Count; $index++) {
@@ -432,8 +497,7 @@ function New-CacheBuilder {
                 }
             }
             catch {
-                Write-Warning "Error processing $($Edges[$index].node.nameWithOwner): $_"
-                $data[$index] = "$repoHash 0 0 0 0"
+                Write-Warning "Error processing $($Edges[$index].node.nameWithOwner): $_ — preserving existing cached entry."
             }
         }
     }
@@ -563,6 +627,8 @@ function Update-SvgOverwrite {
 
     # TargetWidth from config is 56
     # Length = TargetWidth - keyLength - 1 (colon) - 2 (spaces around dots)
+    # Uptime: 56 - 6 - 1 - 2 = 47
+    Update-JustifyFormat -Root $svg -ElementId "age_data" -NewText $AgeData -Length 47
     # Repos: 56 - 5 - 1 - 2 = 48
     Update-JustifyFormat -Root $svg -ElementId "repo_data" -NewText $RepoData -Length 48
     # Contributed: 56 - 11 - 1 - 2 = 42
@@ -582,7 +648,7 @@ function Update-SvgOverwrite {
     # Combined value format: "123++, 456--"
     $addDelValue = ("{0:N0}" -f $LocData[0]) + "++, " + ("{0:N0}" -f $LocData[1]) + "--"
     # (+/-): 56 - 5 - 1 - 2 = 48, minus the combined value length
-    $addDelLength = 48 - $addDelValue.Length
+    $addDelLength = [Math]::Max(0, 48 - $addDelValue.Length)
     if ($addDelLength -le 2) {
         $addDelDots = @('', ' ', '. ')[$addDelLength]
     }
@@ -744,7 +810,9 @@ function Write-Formatter {
     if ($Whitespace) {
         return ("{0:N0}" -f $FunctReturn).PadLeft($Whitespace)
     }
-    return $FunctReturn
+    if ($PSBoundParameters.ContainsKey('FunctReturn')) {
+        return $FunctReturn
+    }
 }
 
 # Main script execution
@@ -754,19 +822,19 @@ Write-Host "Calculation times:"
 $userData = Measure-PerfCounter -ScriptBlock { Get-UserGetter -Username $USER_NAME }
 $script:OWNER_ID = $userData[0][0]
 $accDate = $userData[0][1]
-Write-Formatter -QueryType "account data" -Difference $userData[1]
+$null = Write-Formatter -QueryType "account data" -Difference $userData[1]
 
 # Calculate age
 $ageData = Measure-PerfCounter -ScriptBlock { Get-DailyReadme -BirthYear $Config.BirthYear }
-Write-Formatter -QueryType "age calculation" -Difference $ageData[1]
+$null = Write-Formatter -QueryType "age calculation" -Difference $ageData[1]
 
 # Get LOC data
 $totalLoc = Measure-PerfCounter -ScriptBlock { Get-LocQuery -OwnerAffiliation @('OWNER', 'COLLABORATOR', 'ORGANIZATION_MEMBER') -CommentSize $Config.CacheCommentSize }
 if ($totalLoc[0][3]) {
-    Write-Formatter -QueryType "LOC (cached)" -Difference $totalLoc[1]
+    $null = Write-Formatter -QueryType "LOC (cached)" -Difference $totalLoc[1]
 }
 else {
-    Write-Formatter -QueryType "LOC (no cache)" -Difference $totalLoc[1]
+    $null = Write-Formatter -QueryType "LOC (no cache)" -Difference $totalLoc[1]
 }
 
 # Get commit data

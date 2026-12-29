@@ -1,4 +1,8 @@
 name: README build
+
+permissions:
+  contents: read
+
 on:
   push:
     branches:
@@ -6,12 +10,19 @@ on:
   schedule:
     - cron: "0 4 * * *"
   workflow_dispatch:
+
+concurrency:
+  group: readme-build
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v2
+        uses: actions/checkout@v7
         with:
           fetch-depth: 1
       - name: Update README file
@@ -23,12 +34,12 @@ jobs:
       - name: Commit
         shell: pwsh
         run: |
-          git add .
-          git diff
-          git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git config --global user.name "github-actions[bot]"
-          git diff-index --quiet HEAD
+          git add -- dark_mode.svg light_mode.svg cache/
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+          git diff --cached --quiet
           if ($LASTEXITCODE -eq 1) {
+            git diff --cached --stat
             git commit -m "Updated README"
             git push
           } else {
